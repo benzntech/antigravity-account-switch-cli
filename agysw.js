@@ -959,13 +959,15 @@ async function triggerBackgroundCheck() {
     const remote = execSync("git rev-parse @{u}", { cwd: scriptDir, encoding: "utf8" }).trim();
     
     if (local !== remote) {
-      console.log("\n[agysw] 🔔 An update was detected on GitHub! Updating plugin automatically...");
-      const pullResult = execSync("git pull", { cwd: scriptDir, encoding: "utf8" });
-      console.log(pullResult);
-      console.log("[agysw] 🎉 Update applied successfully! Please re-run your command.\n");
-      process.exit(0);
+      console.log("\n[agysw] Update available — pulling latest version...");
+      try {
+        execSync("git pull", { cwd: scriptDir, encoding: "utf8" });
+        console.log("[agysw] Updated. Continuing with your command...\n");
+      } catch (pullErr) {
+        console.error("[agysw] Auto-update failed: " + pullErr.message + ". Continuing with current version.");
+      }
     }
-  } catch (err) {
+  } catch {
     // Fail silently on background network or folder checks
   }
 }
