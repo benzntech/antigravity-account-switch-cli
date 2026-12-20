@@ -44,7 +44,7 @@ const ANTIGRAVITY_ARCH = os.arch() === 'arm64' ? 'arm64' : os.arch() === 'x64' ?
 const ANTIGRAVITY_CLI_CL_OVERRIDE = process.env.ANTIGRAVITY_CLI_CL;
 // Newest recorded build is first; a changelist paired with an unlisted version
 // is a worse fingerprint than no changelist, so unknown versions omit cl=.
-const ANTIGRAVITY_KNOWN_CL_CHANGELISTS = { '1.5.31': '1044443475', '1.5.25': '1036773067', '1.4.4': '1003595037' };
+const ANTIGRAVITY_KNOWN_CL_CHANGELISTS = { '1.6.1': '1048171266', '1.5.31': '1044443475', '1.5.25': '1036773067', '1.4.4': '1003595037' };
 
 // Opt-in spacing between batch token refreshes to avoid anti-abuse limits.
 // Set BG_REFRESH_GOOGLE_DELAY_MS (ms) to enable. 0 or unset = off.
@@ -491,7 +491,7 @@ function writeToKeyring(payloadStr) {
 }
 
 async function doSwitch(index, storage, options = {}) {
-  const { safe = false, force = false } = options;
+  const { safe = false, force = false, exitOnThrottle = true } = options;
   const account = storage.accounts[index];
   console.log(`Switching active keyring session to: ${account.email}...`);
 
@@ -501,7 +501,8 @@ async function doSwitch(index, storage, options = {}) {
     if (elapsed < DEFAULT_MIN_SWITCH_INTERVAL_MS) {
       const waitSec = Math.ceil((DEFAULT_MIN_SWITCH_INTERVAL_MS - elapsed) / 1000);
       console.log(`[agysw] Safeguard: minimum switch interval active (${waitSec}s remaining). Use --force to override.`);
-      process.exit(0);
+      if (exitOnThrottle) process.exit(0);
+      return false;
     }
     const jitterMs = 500 + Math.floor(Math.random() * 1500);
     await sleep(jitterMs);
@@ -561,6 +562,65 @@ async function doSwitch(index, storage, options = {}) {
   }
 }
 
+const QUOTA_ERROR_RE = /individual quota reached|resource_exhausted|quota exceeded|rate limit(?:ed)?/i;
+
+function resolveAgyBinary() {
+  if (process.env.AGY_BIN) return process.env.AGY_BIN;
+  try {
+    const found = execSync('command -v agy', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (found) return found;
+  } catch {}
+  return join(os.homedir(), '.local', 'bin', 'agy');
+}
+
+function getHealthyEntries(storage, safe) {
+  const now = Date.now();
+  return storage.accounts
+    .map((a, i) => ({ a, i }))
+    .filter(({ a }) => safe ? isAccountHealthy(a, now) : (!a.disabled && (!a.cooldownUntil || a.cooldownUntil < now)));
+}
+
+function pickNextHealthyIndex(healthyEntries, currentIndex, strategy) {
+  const healthyIndices = healthyEntries.map(({ i }) => i);
+  if (strategy === 'sticky') {
+    if (healthyIndices.includes(currentIndex)) return currentIndex;
+    return healthyIndices.find(i => i > currentIndex) ?? healthyIndices[0];
+  }
+  if (strategy === 'random') {
+    const others = healthyIndices.filter(i => i !== currentIndex);
+    const pool = others.length > 0 ? others : healthyIndices;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  if (strategy === 'least-used') {
+    const candidates = healthyEntries.filter(({ i }) => i !== currentIndex || healthyEntries.length === 1);
+    candidates.sort((a, b) => (a.a.lastUsed || 0) - (b.a.lastUsed || 0));
+    return candidates[0].i;
+  }
+  const next = healthyIndices.find(i => i > currentIndex);
+  return next !== undefined ? next : healthyIndices[0];
+}
+
+function spawnAgy(bin, agyArgs, { capture = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, agyArgs, {
+      stdio: capture ? ['inherit', 'pipe', 'pipe'] : 'inherit',
+    });
+    let quotaHit = false;
+    const scanChunk = (chunk, stream) => {
+      stream.write(chunk);
+      if (!quotaHit && QUOTA_ERROR_RE.test(chunk.toString('utf8'))) {
+        quotaHit = true;
+      }
+    };
+    if (capture) {
+      child.stdout.on('data', (chunk) => scanChunk(chunk, process.stdout));
+      child.stderr.on('data', (chunk) => scanChunk(chunk, process.stderr));
+    }
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code: code ?? 1, quotaHit }));
+  });
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const command = args[0];
@@ -582,6 +642,7 @@ Usage:
   node agysw.js strategy [round-robin|random|sticky|least-used]
                                                - View or set default rotation strategy
   node agysw.js cooldown [hours=4]             - Mark current exhausted, rotate to next
+  node agysw.js run [--] [agy args...]         - Auto-rotate and launch agy (auto-retries on quota error in non-TTY mode)
     `);
     process.exit(0);
   }
@@ -753,10 +814,7 @@ Usage:
     const strategyArg = args.find(a => a.startsWith('--strategy='));
     const strategy = strategyArg ? strategyArg.split('=')[1] : (storage.rotateStrategy || 'round-robin');
 
-    const now = Date.now();
-    const healthyEntries = storage.accounts
-      .map((a, i) => ({ a, i }))
-      .filter(({ a }) => safe ? isAccountHealthy(a, now) : (!a.disabled && (!a.cooldownUntil || a.cooldownUntil < now)));
+    const healthyEntries = getHealthyEntries(storage, safe);
 
     if (healthyEntries.length === 0) {
       console.error("Error: All accounts are in rate-limit cooldown. Cannot rotate.");
@@ -765,33 +823,7 @@ Usage:
 
     const healthyIndices = healthyEntries.map(({ i }) => i);
     const currentIndex = storage.activeIndex ?? 0;
-    let targetIndex;
-
-    if (strategy === 'sticky') {
-      // Stay on current if healthy; only switch if exhausted
-      if (healthyIndices.includes(currentIndex)) {
-        process.exit(0); // already on healthy, stay
-      }
-      const next = healthyIndices.find(i => i > currentIndex) ?? healthyIndices[0];
-      targetIndex = next;
-
-    } else if (strategy === 'random') {
-      // Pick random healthy account (excluding current unless only option)
-      const others = healthyIndices.filter(i => i !== currentIndex);
-      const pool = others.length > 0 ? others : healthyIndices;
-      targetIndex = pool[Math.floor(Math.random() * pool.length)];
-
-    } else if (strategy === 'least-used') {
-      // Pick healthy account with oldest lastUsed timestamp
-      const candidates = healthyEntries.filter(({ i }) => i !== currentIndex || healthyEntries.length === 1);
-      candidates.sort((a, b) => (a.a.lastUsed || 0) - (b.a.lastUsed || 0));
-      targetIndex = candidates[0].i;
-
-    } else {
-      // Default: round-robin — always advance to next healthy past current
-      const next = healthyIndices.find(i => i > currentIndex);
-      targetIndex = next !== undefined ? next : healthyIndices[0]; // wrap around
-    }
+    const targetIndex = pickNextHealthyIndex(healthyEntries, currentIndex, strategy);
 
     if (targetIndex === currentIndex && !force) {
       // Only one healthy account — no choice but to stay
@@ -806,6 +838,65 @@ Usage:
         process.exit(0);
       }
       process.exit(1);
+    }
+  }
+
+  if (command === 'run') {
+    const rawArgs = args.slice(1);
+    const agyArgs = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
+    const safe = storage.safeguards !== false;
+    const strategy = storage.rotateStrategy || 'round-robin';
+    const agyBin = resolveAgyBinary();
+
+    const healthyEntries = getHealthyEntries(storage, safe);
+    if (healthyEntries.length === 0) {
+      console.error("Error: All accounts are in rate-limit cooldown. Cannot run agy.");
+      process.exit(1);
+    }
+
+    const currentIndex = storage.activeIndex ?? 0;
+    const initialTarget = pickNextHealthyIndex(healthyEntries, currentIndex, strategy);
+    if (initialTarget !== currentIndex) {
+      await doSwitch(initialTarget, storage, { safe, force: false, exitOnThrottle: false });
+    }
+
+    const isInteractive = Boolean(process.stdout.isTTY && process.stdin.isTTY);
+    const maxRetries = Math.min(Math.max(storage.accounts.length - 1, 0), 5);
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let result;
+      try {
+        result = await spawnAgy(agyBin, agyArgs, { capture: !isInteractive });
+      } catch (err) {
+        console.error(`[Error] Failed to launch agy (${agyBin}): ${err.message}`);
+        process.exit(1);
+      }
+
+      if (result.code === 0 || !result.quotaHit || attempt === maxRetries) {
+        process.exit(result.code);
+      }
+
+      const activeIdx = storage.activeIndex ?? 0;
+      const activeAcc = storage.accounts[activeIdx];
+      if (activeAcc) {
+        const cooldownUntil = Date.now() + AUTO_COOLDOWN_HOURS * 60 * 60 * 1000;
+        activeAcc.cooldownUntil = cooldownUntil;
+        await writeAccountsStorage(storage);
+        console.error(`[agysw] Quota error detected on ${activeAcc.email}. Cooldown for ${AUTO_COOLDOWN_HOURS}h; rotating...`);
+      }
+
+      const remaining = getHealthyEntries(storage, safe).filter(({ i }) => i !== activeIdx);
+      if (remaining.length === 0) {
+        console.error("[agysw] No healthy accounts remaining. Exiting.");
+        process.exit(result.code);
+      }
+
+      const nextIdx = pickNextHealthyIndex(remaining, activeIdx, strategy);
+      const switched = await doSwitch(nextIdx, storage, { safe, force: true, exitOnThrottle: false });
+      if (!switched) {
+        console.error("[agysw] Failed to switch to next account. Exiting.");
+        process.exit(result.code);
+      }
     }
   }
 
@@ -858,7 +949,7 @@ Usage:
 // Global Silent Auto-Update Check
 async function triggerBackgroundCheck() {
   const args = process.argv.slice(2);
-  if (args[0] === 'update') return; // skip checking if user explicitly called update
+  if (args[0] === 'update' || args[0] === 'run') return; // skip checking on explicit update or latency-sensitive run
   
   try {
     const scriptDir = dirname(fileURLToPath(import.meta.url));
