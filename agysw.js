@@ -44,7 +44,7 @@ const ANTIGRAVITY_ARCH = os.arch() === 'arm64' ? 'arm64' : os.arch() === 'x64' ?
 const ANTIGRAVITY_CLI_CL_OVERRIDE = process.env.ANTIGRAVITY_CLI_CL;
 // Newest recorded build is first; a changelist paired with an unlisted version
 // is a worse fingerprint than no changelist, so unknown versions omit cl=.
-const ANTIGRAVITY_KNOWN_CL_CHANGELISTS = { '1.6.1': '1048171266', '1.5.31': '1044443475', '1.5.25': '1036773067', '1.4.4': '1003595037' };
+const ANTIGRAVITY_KNOWN_CL_CHANGELISTS = { '1.6.1': '1042562424', '1.5.31': '1044443475', '1.5.25': '1036773067', '1.4.4': '1003595037' };
 
 // Opt-in spacing between batch token refreshes to avoid anti-abuse limits.
 // Set BG_REFRESH_GOOGLE_DELAY_MS (ms) to enable. 0 or unset = off.

@@ -6,12 +6,15 @@ description: Multi-account credential manager and switcher for the Antigravity C
 ## Commands
 
 ```bash
+agysw login [--manual] [--no-switch]  # sign in via OAuth and add account
 agysw list                           # show all accounts + status
 agysw current                        # show active account
 agysw switch <index|email>           # switch to specific account
 agysw rotate                         # advance to next healthy account (uses saved strategy)
 agysw rotate --strategy=<s>          # one-time: round-robin | random | sticky | least-used
 agysw rotate --force                 # advance even if only one healthy account
+agysw run [--] [agy args...]         # auto-rotate and launch agy, retry on quota errors
+agysw safeguards [on|off]            # view or toggle default rate-limit safeguards
 agysw strategy [round-robin|random|sticky|least-used]  # view or set default strategy
 agysw cooldown [hours=4]             # mark current exhausted, rotate to next
 agysw update                         # pull latest from GitHub
