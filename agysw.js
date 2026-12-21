@@ -562,7 +562,48 @@ async function doSwitch(index, storage, options = {}) {
   }
 }
 
-const QUOTA_ERROR_RE = /individual quota reached|resource_exhausted|quota exceeded|rate limit(?:ed)?/i;
+const QUOTA_ERROR_RE = /individual quota reached|resource_exhausted|model_capacity_exhausted|quota (reached|exceeded|exhausted)|rate limit(?:ed)?/i;
+
+/**
+ * Ask Google whether the ACTIVE account is actually quota-exhausted (any 5h
+ * window nearly spent). Works in TTY mode, where agy's output is passed
+ * through unscanned and text-based detection is impossible.
+ */
+async function isUpstreamQuotaExhausted(storage) {
+  const idx = storage.activeIndex ?? 0;
+  const acc = storage.accounts[idx];
+  if (!acc) return false;
+  try {
+    let token = acc.accessToken;
+    const fresh = token && acc.tokenExpiry && Date.parse(acc.tokenExpiry) > Date.now() + 60_000;
+    if (!fresh) {
+      const r = await refreshAccessToken(acc.refreshToken);
+      token = r.access_token;
+      acc.accessToken = token;
+      acc.tokenExpiry = new Date(Date.now() + (r.expires_in ?? 3600) * 1000).toISOString();
+    }
+    const res = await fetch('https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'User-Agent': buildAntigravityCliUserAgent(),
+        'Accept-Encoding': 'gzip',
+      },
+      body: JSON.stringify(acc.projectId ? { project: acc.projectId } : {}),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    for (const g of data.groups || []) {
+      for (const b of g.buckets || []) {
+        if (b.window === '5h' && typeof b.remainingFraction === 'number' && b.remainingFraction < 0.02) return true;
+      }
+    }
+  } catch {
+    // Endpoint unavailable — fall back on the text scan result (false).
+  }
+  return false;
+}
 
 function resolveAgyBinary() {
   if (process.env.AGY_BIN) return process.env.AGY_BIN;
@@ -872,7 +913,15 @@ Usage:
         process.exit(1);
       }
 
-      if (result.code === 0 || !result.quotaHit || attempt === maxRetries) {
+      // In TTY mode agy's output is passed through unscanned, so text-based
+      // detection never fires. On a non-zero exit, ask Google directly
+      // whether the active account is actually exhausted.
+      let quotaHit = result.quotaHit;
+      if (!quotaHit && result.code !== 0) {
+        quotaHit = await isUpstreamQuotaExhausted(storage);
+      }
+
+      if (result.code === 0 || !quotaHit || attempt === maxRetries) {
         process.exit(result.code);
       }
 
