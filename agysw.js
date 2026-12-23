@@ -647,18 +647,25 @@ function spawnAgy(bin, agyArgs, { capture = false } = {}) {
       stdio: capture ? ['inherit', 'pipe', 'pipe'] : 'inherit',
     });
     let quotaHit = false;
+    let tail = '';
     const scanChunk = (chunk, stream) => {
+      const text = chunk.toString('utf8');
       stream.write(chunk);
-      if (!quotaHit && QUOTA_ERROR_RE.test(chunk.toString('utf8'))) {
-        quotaHit = true;
-      }
+      if (!quotaHit && QUOTA_ERROR_RE.test(text)) quotaHit = true;
+      // Keep a rolling tail so "Resets in N h M m" survives chunk boundaries.
+      tail = (tail + text).slice(-2048);
     };
     if (capture) {
       child.stdout.on('data', (chunk) => scanChunk(chunk, process.stdout));
       child.stderr.on('data', (chunk) => scanChunk(chunk, process.stderr));
     }
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code: code ?? 1, quotaHit }));
+    child.on('close', (code) => {
+      const m = tail.match(/resets in (\d+)h\s*(\d+)?m?/i);
+      let cooldownMs = 0;
+      if (m) cooldownMs = (parseInt(m[1], 10) * 60 + (m[2] ? parseInt(m[2], 10) : 0)) * 60_000;
+      resolve({ code: code ?? 1, quotaHit, tail, cooldownMs });
+    });
   });
 }
 
@@ -902,12 +909,15 @@ Usage:
     }
 
     const isInteractive = Boolean(process.stdout.isTTY && process.stdin.isTTY);
+    // Print mode (-p/--print) is one-shot: capture + tee + scan is safe even
+    // on a TTY, which is where quota errors otherwise go undetected.
+    const capture = !isInteractive || agyArgs.includes('-p') || agyArgs.includes('--print');
     const maxRetries = Math.min(Math.max(storage.accounts.length - 1, 0), 5);
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let result;
       try {
-        result = await spawnAgy(agyBin, agyArgs, { capture: !isInteractive });
+        result = await spawnAgy(agyBin, agyArgs, { capture });
       } catch (err) {
         console.error(`[Error] Failed to launch agy (${agyBin}): ${err.message}`);
         process.exit(1);
@@ -928,10 +938,14 @@ Usage:
       const activeIdx = storage.activeIndex ?? 0;
       const activeAcc = storage.accounts[activeIdx];
       if (activeAcc) {
-        const cooldownUntil = Date.now() + AUTO_COOLDOWN_HOURS * 60 * 60 * 1000;
-        activeAcc.cooldownUntil = cooldownUntil;
+        // Prefer the reset window agy actually reported ("Resets in 111h..."),
+        // capped so a stuck/stale account never parks the pool for days.
+        const cooldownMs = result.cooldownMs
+          ? Math.min(result.cooldownMs, 36 * 60 * 60 * 1000)
+          : AUTO_COOLDOWN_HOURS * 60 * 60 * 1000;
+        activeAcc.cooldownUntil = Date.now() + cooldownMs;
         await writeAccountsStorage(storage);
-        console.error(`[agysw] Quota error detected on ${activeAcc.email}. Cooldown for ${AUTO_COOLDOWN_HOURS}h; rotating...`);
+        console.error(`[agysw] Quota error detected on ${activeAcc.email}. Cooldown for ${Math.round(cooldownMs / 3600000 * 10) / 10}h; rotating...`);
       }
 
       const remaining = getHealthyEntries(storage, safe).filter(({ i }) => i !== activeIdx);
